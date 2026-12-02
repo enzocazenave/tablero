@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Paleta rápida</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
+</head>
+<body class="palette">
+  <div class="p-input">
+    <span class="p-ic" id="p-ic"></span>
+    <input id="q" autocomplete="off" spellcheck="false" placeholder="Buscar o crear una tarea…">
+    <span class="p-count" id="p-count"></span>
+  </div>
+  <div id="list" class="p-list" role="listbox"></div>
+  <footer class="p-foot">
+    <span><kbd>↑</kbd><kbd>↓</kbd> navegar</span>
+    <span><kbd>Enter</kbd> abrir</span>
+    <span><kbd>Ctrl</kbd><kbd>←</kbd><kbd>→</kbd> mover de columna</span>
+    <span class="spacer"></span>
+    <span><kbd>Esc</kbd> cerrar</span>
+  </footer>
+  <script src="common.js"></script>
+  <script src="quick.js"></script>
+</body>
+</html>

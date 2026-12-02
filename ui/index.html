@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tablero</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
+</head>
+<body class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c86f0"/><stop offset="1" stop-color="#5e6ad2"/></linearGradient></defs>
+        <rect width="20" height="20" rx="5" fill="url(#lg)"/>
+        <rect x="4" y="4.5" width="3.2" height="10.5" rx="1" fill="#fff"/>
+        <rect x="8.4" y="4.5" width="3.2" height="7.8" rx="1" fill="#fff"/>
+        <rect x="12.8" y="4.5" width="3.2" height="5.2" rx="1" fill="#fff"/>
+      </svg>
+      <span>Tablero</span>
+    </div>
+    <label class="search">
+      <span class="search-ic"></span>
+      <input id="search" placeholder="Buscar tareas" spellcheck="false" autocomplete="off">
+      <kbd class="search-kbd">/</kbd>
+      <button class="search-clear" id="search-clear" title="Limpiar" tabindex="-1"></button>
+    </label>
+    <button id="filter-btn" class="btn ghost sm filter-btn" title="Filtrar por vencimiento, prioridad o etiqueta"><span class="btn-ic" data-icon="filter"></span>Filtrar</button>
+    <div class="spacer"></div>
+    <button id="archive-btn" class="icon-btn" title="Archivo y repeticiones programadas"></button>
+    <button id="theme-btn" class="icon-btn"></button>
+    <button id="settings-btn" class="icon-btn" title="Configuración"></button>
+    <button id="help-btn" class="icon-btn" title="Atajos de teclado  (?)"></button>
+    <button id="new-task" class="btn primary"><span class="btn-ic"></span>Nueva tarea</button>
+  </header>
+
+  <main id="board" class="board"></main>
+
+  <!-- Detalle de tarea -->
+  <div id="modal-backdrop" class="backdrop hidden">
+    <div class="modal" id="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <label class="col-pick"><span class="dot" id="m-col-dot"></span><select id="m-col" title="Mover a columna"></select></label>
+        <div class="spacer"></div>
+        <button id="m-archive" class="icon-btn" title="Archivar tarea"></button>
+        <button id="m-delete" class="icon-btn danger" title="Eliminar tarea"></button>
+        <button id="m-close" class="icon-btn" title="Cerrar  (Esc)"></button>
+      </div>
+      <div class="m-body">
+        <textarea id="m-title" class="m-title" rows="1" placeholder="Título de la tarea" spellcheck="false"></textarea>
+        <div class="props">
+          <label class="prop" id="p-prio"><span class="prop-ic" id="m-prio-ic"></span>
+            <select id="m-priority">
+              <option value="0">Sin prioridad</option>
+              <option value="1">Baja</option>
+              <option value="2">Media</option>
+              <option value="3">Alta</option>
+              <option value="4">Urgente</option>
+            </select>
+          </label>
+          <label class="prop"><span class="prop-ic" data-icon="calendar"></span><input type="date" id="m-due"></label>
+          <label class="prop" id="p-recur" title="Al terminarla, la próxima aparece sola el día que vence"><span class="prop-ic" data-icon="repeat"></span><select id="m-recur"></select></label>
+          <label class="prop grow"><span class="prop-ic" data-icon="tag"></span><input id="m-labels" placeholder="Etiquetas, separadas por coma" spellcheck="false"></label>
+        </div>
+        <div class="desc">
+          <div id="m-desc-view" class="md" title="Click para editar"></div>
+          <textarea id="m-desc" class="m-desc hidden" placeholder="Escribí en Markdown…  **negrita**, - [ ] checklist, `código`, [link](https://…)"></textarea>
+        </div>
+        <section class="atts-section">
+          <div class="section-head">
+            <span>Adjuntos</span><span class="count" id="m-att-count"></span>
+            <div class="spacer"></div>
+            <button class="btn ghost sm" id="m-attach"><span class="btn-ic" data-icon="clip"></span>Adjuntar</button>
+          </div>
+          <div id="m-atts" class="atts"></div>
+        </section>
+      </div>
+      <div class="m-foot"><span id="m-meta"></span><span class="spacer"></span><span>Arrastrá archivos o pegá imágenes para adjuntar</span></div>
+      <div class="drop-overlay"><div><span data-icon="clip"></span>Soltá para adjuntar</div></div>
+      <input type="file" id="file-input" multiple hidden>
+    </div>
+  </div>
+
+  <!-- Atajos -->
+  <div id="help-backdrop" class="backdrop hidden">
+    <div class="modal help" role="dialog" aria-modal="true">
+      <div class="modal-head"><strong>Atajos de teclado</strong><div class="spacer"></div><button class="icon-btn" id="help-close"></button></div>
+      <div class="help-grid">
+        <h4>En cualquier lado</h4>
+        <div><span>Paleta rápida: ver, buscar y crear tareas</span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Espacio</kbd></div>
+        <div><span>Mostrar / ocultar el tablero</span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></div>
+        <h4>En el tablero</h4>
+        <div><span>Nueva tarea</span><kbd>N</kbd></div>
+        <div><span>Buscar</span><kbd>/</kbd></div>
+        <div><span>Ver atajos</span><kbd>?</kbd></div>
+        <div><span>Cambiar tema (sistema → claro → oscuro)</span><kbd>T</kbd></div>
+        <div><span>Filtrar</span><kbd>F</kbd></div>
+        <div><span>Cerrar / cancelar</span><kbd>Esc</kbd></div>
+        <h4>En una tarea</h4>
+        <div><span>Terminar de editar la descripción</span><kbd>Ctrl</kbd><kbd>Enter</kbd></div>
+        <div><span>Negrita / cursiva</span><kbd>Ctrl</kbd><kbd>B</kbd><kbd>Ctrl</kbd><kbd>I</kbd></div>
+        <div><span>Adjuntar imagen del portapapeles</span><kbd>Ctrl</kbd><kbd>V</kbd></div>
+        <h4>Al crear</h4>
+        <div><span>Etiqueta y prioridad en el título</span><code>#bug !alta</code></div>
+        <div><span>Vence hoy / mañana</span><code>@hoy</code><code>@mañana</code></div>
+        <h4>Al buscar</h4>
+        <div><span>Por etiqueta o prioridad</span><code>#bug</code><code>!urgente</code></div>
+        <div><span>Por vencimiento</span><code>@vencidas</code><code>@hoy</code><code>@semana</code></div>
+        <div><span>Sin fecha / que se repiten</span><code>@sinfecha</code><code>@repite</code></div>
+        <div><span>Click en un chip de una tarjeta</span><span class="help-note">filtra por eso</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Configuración -->
+  <div id="settings-backdrop" class="backdrop hidden">
+    <div class="modal settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-head"><strong id="settings-title">Configuración</strong><div class="spacer"></div><button class="icon-btn" id="settings-close"></button></div>
+      <div class="settings-body">
+        <label class="setting">
+          <div><div class="setting-name">Iniciar con Windows</div><div class="setting-desc">Arranca escondido en la bandeja, listo para los atajos.</div></div>
+          <input type="checkbox" class="switch" id="s-autostart">
+        </label>
+        <label class="setting">
+          <div><div class="setting-name">Avisar vencimientos</div><div class="setting-desc">Una notificación por día con lo que vence hoy o ya venció.</div></div>
+          <input type="checkbox" class="switch" id="s-notify">
+        </label>
+        <label class="setting">
+          <div><div class="setting-name">Archivar terminadas</div><div class="setting-desc">Las tareas de columnas de terminadas se guardan en el archivo pasado este tiempo.</div></div>
+          <select id="s-archive" class="setting-select">
+            <option value="0">Nunca</option>
+            <option value="1">Después de 1 día</option>
+            <option value="3">Después de 3 días</option>
+            <option value="7">Después de 1 semana</option>
+            <option value="14">Después de 2 semanas</option>
+            <option value="30">Después de 1 mes</option>
+          </select>
+        </label>
+        <div class="setting">
+          <div><div class="setting-name">Tema</div></div>
+          <div class="segmented" id="s-theme"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Archivo y programadas -->
+  <div id="archive-backdrop" class="backdrop hidden">
+    <div class="modal archive" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <div class="tabs" role="tablist">
+          <button class="tab" data-tab="archive" role="tab"></button>
+          <button class="tab" data-tab="scheduled" role="tab"></button>
+        </div>
+        <div class="spacer"></div>
+        <button class="icon-btn" id="archive-close"></button>
+      </div>
+      <div class="archive-tools">
+        <label class="search sm"><span class="search-ic"></span><input id="archive-search" placeholder="Buscar" spellcheck="false" autocomplete="off"></label>
+        <div class="spacer"></div>
+        <button class="btn ghost sm danger-text" id="archive-clear">Vaciar archivo</button>
+      </div>
+      <div class="archive-list" id="archive-list"></div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script src="common.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
