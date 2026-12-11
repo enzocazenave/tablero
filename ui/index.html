@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Tablero</title>
+  <title>Toto</title>
   <link rel="stylesheet" href="style.css">
   <script src="theme.js"></script>
 </head>
@@ -17,7 +17,7 @@
         <rect x="8.4" y="4.5" width="3.2" height="7.8" rx="1" fill="#fff"/>
         <rect x="12.8" y="4.5" width="3.2" height="5.2" rx="1" fill="#fff"/>
       </svg>
-      <span>Tablero</span>
+      <span>Toto</span>
     </div>
     <label class="search">
       <span class="search-ic"></span>
@@ -34,12 +34,20 @@
     <button id="new-task" class="btn primary"><span class="btn-ic"></span>Nueva tarea</button>
   </header>
 
-  <main id="board" class="board"></main>
+  <div class="workspace">
+    <nav id="sidebar" class="sidebar"></nav>
+    <main id="board" class="board"></main>
+    <main id="today" class="today hidden"></main>
+    <main id="calendar" class="calendar hidden"></main>
+    <main id="notes" class="notes hidden"></main>
+  </div>
 
   <!-- Detalle de tarea -->
   <div id="modal-backdrop" class="backdrop hidden">
     <div class="modal" id="modal" role="dialog" aria-modal="true">
       <div class="modal-head">
+        <label class="col-pick" id="m-proj-pick" title="Mover a otro proyecto"><span class="dot" id="m-proj-dot"></span><select id="m-proj"></select></label>
+        <span class="crumb-sep" id="m-proj-sep">/</span>
         <label class="col-pick"><span class="dot" id="m-col-dot"></span><select id="m-col" title="Mover a columna"></select></label>
         <div class="spacer"></div>
         <button id="m-archive" class="icon-btn" title="Archivar tarea"></button>
@@ -58,7 +66,7 @@
               <option value="4">Urgente</option>
             </select>
           </label>
-          <label class="prop"><span class="prop-ic" data-icon="calendar"></span><input type="date" id="m-due"></label>
+          <label class="prop"><span class="prop-ic" data-icon="calendar"></span><input type="date" id="m-due"><input type="time" id="m-time" title="Hora: te avisa en Windows y por Telegram"></label>
           <label class="prop" id="p-recur" title="Al terminarla, la próxima aparece sola el día que vence"><span class="prop-ic" data-icon="repeat"></span><select id="m-recur"></select></label>
           <label class="prop grow"><span class="prop-ic" data-icon="tag"></span><input id="m-labels" placeholder="Etiquetas, separadas por coma" spellcheck="false"></label>
         </div>
@@ -88,13 +96,18 @@
       <div class="help-grid">
         <h4>En cualquier lado</h4>
         <div><span>Paleta rápida: ver, buscar y crear tareas</span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Espacio</kbd></div>
-        <div><span>Mostrar / ocultar el tablero</span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></div>
-        <h4>En el tablero</h4>
+        <div><span>Mostrar / ocultar Toto</span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></div>
+        <h4>En la ventana</h4>
         <div><span>Nueva tarea</span><kbd>N</kbd></div>
         <div><span>Buscar</span><kbd>/</kbd></div>
         <div><span>Ver atajos</span><kbd>?</kbd></div>
         <div><span>Cambiar tema (sistema → claro → oscuro)</span><kbd>T</kbd></div>
         <div><span>Filtrar</span><kbd>F</kbd></div>
+        <div><span>Ir a Hoy / calendario / notas</span><kbd>H</kbd><kbd>C</kbd><kbd>O</kbd></div>
+        <div><span>En notas: nueva nota</span><kbd>N</kbd></div>
+        <div><span>Calendario: mes anterior / siguiente</span><kbd>←</kbd><kbd>→</kbd></div>
+        <div><span>Calendario: nuevo evento ese día</span><span class="help-note">doble click en el día</span></div>
+        <div><span>Ir al proyecto 1, 2, 3…</span><kbd>1</kbd><kbd>…</kbd><kbd>9</kbd></div>
         <div><span>Cerrar / cancelar</span><kbd>Esc</kbd></div>
         <h4>En una tarea</h4>
         <div><span>Terminar de editar la descripción</span><kbd>Ctrl</kbd><kbd>Enter</kbd></div>
@@ -103,6 +116,8 @@
         <h4>Al crear</h4>
         <div><span>Etiqueta y prioridad en el título</span><code>#bug !alta</code></div>
         <div><span>Vence hoy / mañana</span><code>@hoy</code><code>@mañana</code></div>
+        <div><span>Con hora: te avisa a esa hora</span><code>@18:00</code><code>@9hs</code></div>
+        <div><span>En la paleta: guardar una nota</span><code>nota: …</code></div>
         <h4>Al buscar</h4>
         <div><span>Por etiqueta o prioridad</span><code>#bug</code><code>!urgente</code></div>
         <div><span>Por vencimiento</span><code>@vencidas</code><code>@hoy</code><code>@semana</code></div>
@@ -140,6 +155,11 @@
           <div><div class="setting-name">Tema</div></div>
           <div class="segmented" id="s-theme"></div>
         </div>
+        <div class="settings-section">
+          <span data-icon="send"></span>Telegram
+          <span class="settings-section-note">Funciona mientras la compu esté prendida</span>
+        </div>
+        <div id="bot-box"></div>
       </div>
     </div>
   </div>

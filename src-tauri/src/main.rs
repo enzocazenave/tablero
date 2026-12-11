@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use chrono::{Datelike, Duration as Days, Local, Months, NaiveDate, Weekday};
+use chrono::{Datelike, Duration as Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -19,6 +19,8 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+mod bot;
 
 const TRAY_ID: &str = "tray";
 const TRAY_MAX_TASKS: usize = 12;
@@ -65,6 +67,10 @@ struct Task {
     priority: u8,
     labels: Vec<String>,
     due: Option<String>,
+    /// Hora del recordatorio (HH:MM), el día de `due`.
+    time: Option<String>,
+    /// Último recordatorio enviado ("AAAA-MM-DD HH:MM"), para no repetirlo.
+    reminded: Option<String>,
     created_at: u64,
     attachments: Vec<Attachment>,
     /// Cuándo entró a una columna de terminadas (lo pone el backend).
@@ -76,6 +82,8 @@ struct Task {
 #[serde(default, rename_all = "camelCase")]
 struct Column {
     id: String,
+    /// Proyecto al que pertenece.
+    project: String,
     title: String,
     color: String,
     /// Las columnas "en foco" se muestran en la bandeja y primero en la paleta.
@@ -83,6 +91,47 @@ struct Column {
     /// Columna de terminadas: no cuenta para vencimientos y se archiva sola.
     done: bool,
     tasks: Vec<Task>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Project {
+    id: String,
+    name: String,
+    color: String,
+}
+
+/// Algo del calendario que no es una tarea: un turno, una reunión, un cumpleaños.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+struct Event {
+    id: String,
+    title: String,
+    /// AAAA-MM-DD
+    date: String,
+    /// HH:MM. Sin hora, es de todo el día (y no avisa).
+    time: Option<String>,
+    /// HH:MM de fin, opcional.
+    end: Option<String>,
+    /// Proyecto (para el color), opcional.
+    project: Option<String>,
+    notes: String,
+    /// Último aviso mandado ("AAAA-MM-DD HH:MM").
+    reminded: Option<String>,
+    created_at: u64,
+}
+
+/// Una nota suelta: ideas, links, listas que no son tareas.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+struct Note {
+    id: String,
+    title: String,
+    /// Markdown, como la descripción de las tareas.
+    body: String,
+    pinned: bool,
+    created_at: u64,
+    updated_at: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -118,7 +167,14 @@ struct Board {
     version: u32,
     /// Sube con cada cambio hecho del lado de Rust (ver `save_board`).
     rev: u64,
+    /// En orden. Cada columna pertenece a uno.
+    projects: Vec<Project>,
     columns: Vec<Column>,
+    /// Eventos del calendario. Solo se cambian con `save_event` / `delete_event`
+    /// (no viajan en `save_board`), así una ventana vieja no pisa lo que agregó el bot.
+    events: Vec<Event>,
+    /// Notas. Igual que los eventos: solo se cambian con `save_note` / `delete_note`.
+    notes: Vec<Note>,
     /// Próximas repeticiones, ocultas hasta su fecha.
     scheduled: Vec<Task>,
     archive: Vec<Archived>,
@@ -176,6 +232,7 @@ fn new_id(prefix: &str) -> String {
 fn column(title: &str, color: &str, focus: bool, done: bool) -> Column {
     Column {
         id: new_id("c"),
+        project: String::new(),
         title: title.into(),
         color: color.into(),
         focus,
@@ -185,6 +242,7 @@ fn column(title: &str, color: &str, focus: bool, done: bool) -> Column {
 }
 
 fn default_board() -> Board {
+    let project = Project { id: new_id("p"), name: "Personal".into(), color: "#5e6ad2".into() };
     let mut columns = vec![
         column("Backlog", "#8b8d98", false, false),
         column("Por hacer", "#5e6ad2", false, false),
@@ -203,15 +261,58 @@ fn default_board() -> Board {
         created_at: now_ms(),
         ..Default::default()
     });
-    Board { version: 1, columns, ..Default::default() }
+    for c in &mut columns {
+        c.project = project.id.clone();
+    }
+    Board { version: BOARD_VERSION, projects: vec![project], columns, ..Default::default() }
+}
+
+/// Columnas nuevas para un proyecto (los proyectos se crean desde la ventana).
+#[cfg(test)]
+fn project_columns(project: &str) -> Vec<Column> {
+    let mut cols = vec![
+        column("Por hacer", "#5e6ad2", false, false),
+        column("En curso", "#f2994a", false, false),
+        column("Hecho", "#4cb782", false, true),
+    ];
+    for c in &mut cols {
+        c.project = project.into();
+    }
+    cols
+}
+
+/// Que haya al menos un proyecto y que cada columna pertenezca a uno que exista.
+fn ensure_projects(board: &mut Board) {
+    if board.projects.is_empty() {
+        board.projects.push(Project { id: new_id("p"), name: "Personal".into(), color: "#5e6ad2".into() });
+    }
+    let first = board.projects[0].id.clone();
+    for c in &mut board.columns {
+        if !board.projects.iter().any(|p| p.id == c.project) {
+            c.project = first.clone();
+        }
+    }
+}
+
+/// Primera columna del primer proyecto (la "1ª columna" de la paleta).
+fn first_column(board: &Board) -> Option<usize> {
+    let p = board.projects.first().map(|p| p.id.as_str());
+    board.columns.iter().position(|c| Some(c.project.as_str()) == p).or(if board.columns.is_empty() { None } else { Some(0) })
+}
+
+const BOARD_VERSION: u32 = 2;
+
+/// v1: columna de terminadas. v2: proyectos (todo va a "Personal").
+fn migrate(board: &mut Board) {
+    if board.version < 1 {
+        pick_done_column(board);
+    }
+    ensure_projects(board);
+    board.version = BOARD_VERSION;
 }
 
 /// Tableros anteriores no tenían columna de terminadas: se elige una.
-fn migrate(board: &mut Board) {
-    if board.version >= 1 {
-        return;
-    }
-    board.version = 1;
+fn pick_done_column(board: &mut Board) {
     if board.columns.iter().any(|c| c.done) {
         return;
     }
@@ -348,6 +449,8 @@ fn next_instance(t: &Task, r: &Recur, today: NaiveDate) -> Task {
         priority: t.priority,
         labels: t.labels.clone(),
         due: Some(fmt_date(next)),
+        time: t.time.clone(),
+        reminded: None,
         created_at: now_ms(),
         attachments: vec![],
         done_at: None,
@@ -362,6 +465,10 @@ fn target_column(board: &Board, col_id: &str) -> usize {
         .columns
         .iter()
         .position(|c| c.id == col_id && !c.done)
+        .or_else(|| {
+            let p = board.projects.first().map(|p| p.id.as_str());
+            board.columns.iter().position(|c| !c.done && Some(c.project.as_str()) == p)
+        })
         .or_else(|| board.columns.iter().position(|c| !c.done))
         .unwrap_or(0)
 }
@@ -402,7 +509,10 @@ fn process(board: &mut Board, today: NaiveDate) -> bool {
 fn inject(store: &mut Store, task: Task, col_hint: &str) {
     let idx = target_column(&store.board, col_hint);
     if store.board.columns.is_empty() {
-        store.board.columns.push(column("Por hacer", "#5e6ad2", false, false));
+        ensure_projects(&mut store.board);
+        let mut c = column("Por hacer", "#5e6ad2", false, false);
+        c.project = store.board.projects[0].id.clone();
+        store.board.columns.push(c);
     }
     let col = &mut store.board.columns[idx];
     store.injected.push(Injection { rev: store.board.rev + 1, column: col.id.clone(), task: task.clone() });
@@ -475,17 +585,85 @@ fn due_summary(late: usize, now: usize) -> String {
     }
 }
 
-/// Se corre al iniciar y cada minuto: repeticiones, archivo y resumen diario.
+fn parse_time(s: &Option<String>) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.as_deref()?, "%H:%M").ok()
+}
+
+/// Un recordatorio que hay que mandar ahora.
+pub struct Reminder {
+    time: String,
+    title: String,
+    /// "Proyecto · Columna"
+    place: String,
+}
+
+/// Tareas de hoy cuya hora ya llegó y todavía no avisaron. Las marca como avisadas.
+fn due_reminders(board: &mut Board, now: NaiveDateTime) -> Vec<Reminder> {
+    // Además del campo guardado, se recuerda en memoria lo ya avisado: si la
+    // ventana guarda una copia vieja de la tarea, no se vuelve a avisar.
+    static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut sent = SENT.lock().unwrap();
+    let today = fmt_date(now.date());
+    let mut out = vec![];
+    let projects = board.projects.clone();
+    for col in board.columns.iter_mut().filter(|c| !c.done) {
+        let project = projects.iter().find(|p| p.id == col.project).map(|p| p.name.as_str()).unwrap_or("");
+        for t in &mut col.tasks {
+            let (Some(due), Some(time)) = (&t.due, parse_time(&t.time)) else { continue };
+            if *due != today || time > now.time() {
+                continue;
+            }
+            let key = format!("{due} {}", time.format("%H:%M"));
+            let mem = format!("{}|{key}", t.id);
+            if t.reminded.as_deref() == Some(key.as_str()) || sent.contains(&mem) {
+                continue;
+            }
+            t.reminded = Some(key);
+            sent.push(mem);
+            let place = if projects.len() > 1 { format!("{project} · {}", col.title) } else { col.title.clone() };
+            out.push(Reminder { time: time.format("%H:%M").to_string(), title: t.title.clone(), place });
+        }
+    }
+    for e in &mut board.events {
+        let Some(time) = parse_time(&e.time) else { continue };
+        if e.date != today || time > now.time() {
+            continue;
+        }
+        let key = format!("{} {}", e.date, time.format("%H:%M"));
+        let mem = format!("{}|{key}", e.id);
+        if e.reminded.as_deref() == Some(key.as_str()) || sent.contains(&mem) {
+            continue;
+        }
+        e.reminded = Some(key);
+        sent.push(mem);
+        let mut place = "Evento".to_string();
+        if let Some(end) = &e.end {
+            place.push_str(&format!(" hasta las {end}"));
+        }
+        if let Some(p) = e.project.as_ref().and_then(|id| projects.iter().find(|p| &p.id == id)) {
+            place.push_str(&format!(" · {}", p.name));
+        }
+        out.push(Reminder { time: time.format("%H:%M").to_string(), title: e.title.clone(), place });
+    }
+    let excess = sent.len().saturating_sub(500);
+    sent.drain(..excess);
+    out
+}
+
+/// Se corre al iniciar y cada minuto: repeticiones, archivo, recordatorios y resumen diario.
 fn tick(app: &AppHandle) {
     let state = app.state::<AppState>();
     let today = today();
     let mut digest = None;
+    let mut reminders = vec![];
     let changed = {
         let mut store = state.store.lock().unwrap();
         let mut changed = release_scheduled(&mut store, today);
         let board = &mut store.board;
         changed |= auto_archive(board);
         changed |= process(board, today);
+        reminders = due_reminders(board, Local::now().naive_local());
+        changed |= !reminders.is_empty();
         let today_s = fmt_date(today);
         if board.settings.last_digest != today_s {
             if board.settings.notify {
@@ -500,7 +678,7 @@ fn tick(app: &AppHandle) {
                     if titles.len() > 4 {
                         body.push_str(&format!("\n… y {} más", titles.len() - 4));
                     }
-                    digest = Some((format!("Tablero: {}", due_summary(late.len(), now.len())), body));
+                    digest = Some((format!("Toto: {}", due_summary(late.len(), now.len())), body));
                 }
             }
             board.settings.last_digest = today_s;
@@ -519,6 +697,11 @@ fn tick(app: &AppHandle) {
     if let Some((title, body)) = digest {
         notify(app, &title, &body);
     }
+    for r in &reminders {
+        notify(app, &format!("⏰ {} · {}", r.time, r.title), &r.place);
+    }
+    bot::remind(app, &reminders);
+    bot::maybe_digest(app);
 }
 
 // ---------- Notificaciones (Windows) ----------
@@ -554,7 +737,7 @@ fn register_notifications(app: &AppHandle, icon: &Path) {
         if ok != 0 {
             return;
         }
-        for (name, value) in [("DisplayName", "Tablero"), ("IconUri", icon.as_str())] {
+        for (name, value) in [("DisplayName", "Toto"), ("IconUri", icon.as_str())] {
             let v = wide(value);
             RegSetValueExW(h, wide(name).as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
         }
@@ -569,7 +752,7 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
     let handle = app.clone();
     let mut toast = Toast::new(&app.config().identifier).title(title).text1(body);
     if icon.exists() {
-        toast = toast.icon(&icon, IconCrop::Square, "Tablero");
+        toast = toast.icon(&icon, IconCrop::Square, "Toto");
     }
     let result = toast
         .on_activated(move |_| {
@@ -599,13 +782,43 @@ fn init_com() {}
 
 // ---------- Texto rápido ----------
 
-/// "Arreglar login #auth !alta @mañana" -> ("Arreglar login", ["auth"], 3, Some(mañana))
-fn parse_quick(text: &str) -> (String, Vec<String>, u8, Option<String>) {
+/// "@18:00", "@9:30", "@18hs", "@18h" -> "18:00". "@18" a secas no cuenta.
+fn quick_time(w: &str) -> Option<String> {
+    let w = w.strip_prefix('@')?.to_lowercase();
+    let (h, m) = if let Some((h, m)) = w.split_once(':') {
+        let m = m.strip_suffix("hs").or_else(|| m.strip_suffix('h')).unwrap_or(m);
+        if m.len() != 2 {
+            return None;
+        }
+        (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+    } else {
+        let h = w.strip_suffix("hs").or_else(|| w.strip_suffix('h'))?;
+        (h.parse::<u32>().ok()?, 0)
+    };
+    NaiveTime::from_hms_opt(h, m, 0).map(|t| t.format("%H:%M").to_string())
+}
+
+/// Texto rápido ya interpretado.
+struct Quick {
+    title: String,
+    labels: Vec<String>,
+    priority: u8,
+    due: Option<String>,
+    time: Option<String>,
+}
+
+/// "Llamar al contador #trabajo !alta @mañana @18:00"
+fn parse_quick(text: &str) -> Quick {
     let mut words = vec![];
     let mut labels = vec![];
     let mut priority = 0;
     let mut due = None;
+    let mut time = None;
     for w in text.split_whitespace() {
+        if let Some(t) = quick_time(w) {
+            time = Some(t);
+            continue;
+        }
         if let Some(l) = w.strip_prefix('#').filter(|l| !l.is_empty()) {
             labels.push(l.to_lowercase());
             continue;
@@ -631,7 +844,14 @@ fn parse_quick(text: &str) -> (String, Vec<String>, u8, Option<String>) {
             None => words.push(w),
         }
     }
-    (words.join(" "), labels, priority, due)
+    // Con hora y sin día: hoy, o mañana si esa hora ya pasó.
+    if let (Some(t), None) = (&time, &due) {
+        let now = Local::now().naive_local();
+        let at = NaiveTime::parse_from_str(t, "%H:%M").ok();
+        let d = if at.is_some_and(|at| at > now.time()) { now.date() } else { now.date() + Days::days(1) };
+        due = Some(fmt_date(d));
+    }
+    Quick { title: words.join(" "), labels, priority, due, time }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -713,7 +933,13 @@ fn get_board(state: State<AppState>) -> Board {
 
 /// La ventana principal manda sus columnas junto con la revisión que conoce.
 #[tauri::command]
-fn save_board(app: AppHandle, state: State<AppState>, mut columns: Vec<Column>, rev: u64) -> Result<(), String> {
+fn save_board(
+    app: AppHandle,
+    state: State<AppState>,
+    mut columns: Vec<Column>,
+    projects: Option<Vec<Project>>,
+    rev: u64,
+) -> Result<(), String> {
     let changed = {
         let mut store = state.store.lock().unwrap();
         // Lo archivado no vuelve por un guardado viejo.
@@ -734,6 +960,10 @@ fn save_board(app: AppHandle, state: State<AppState>, mut columns: Vec<Column>, 
             }
         }
         store.board.columns = columns;
+        if let Some(p) = projects.filter(|p| !p.is_empty()) {
+            store.board.projects = p;
+        }
+        ensure_projects(&mut store.board);
         changed |= process(&mut store.board, today());
         if changed {
             store.board.rev += 1;
@@ -750,19 +980,114 @@ fn save_board(app: AppHandle, state: State<AppState>, mut columns: Vec<Column>, 
     Ok(())
 }
 
+/// Valida y normaliza un evento (fecha, horas, título).
+fn clean_event(mut e: Event) -> Result<Event, String> {
+    e.title = e.title.trim().to_string();
+    if e.title.is_empty() {
+        return Err("Falta el título".into());
+    }
+    NaiveDate::parse_from_str(&e.date, "%Y-%m-%d").map_err(|_| format!("Fecha inválida: {}", e.date))?;
+    let norm = |t: &Option<String>| -> Result<Option<String>, String> {
+        match t.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            None => Ok(None),
+            Some(t) => NaiveTime::parse_from_str(t, "%H:%M")
+                .map(|t| Some(t.format("%H:%M").to_string()))
+                .map_err(|_| format!("Hora inválida: {t}")),
+        }
+    };
+    e.time = norm(&e.time)?;
+    e.end = if e.time.is_some() { norm(&e.end)? } else { None };
+    if e.id.is_empty() {
+        e.id = new_id("e");
+    }
+    if e.created_at == 0 {
+        e.created_at = now_ms();
+    }
+    Ok(e)
+}
+
+/// Crea o actualiza un evento; los eventos quedan ordenados por fecha y hora.
+fn upsert_event(board: &mut Board, e: Event) {
+    match board.events.iter_mut().find(|x| x.id == e.id) {
+        Some(x) => *x = e,
+        None => board.events.push(e),
+    }
+    board.events.sort_by(|a, b| (&a.date, a.time.as_deref().unwrap_or("")).cmp(&(&b.date, b.time.as_deref().unwrap_or(""))));
+}
+
+#[tauri::command]
+fn save_event(app: AppHandle, event: Event) -> Result<Event, String> {
+    let e = clean_event(event)?;
+    mutate(&app, |store| {
+        upsert_event(&mut store.board, e.clone());
+        Ok(e)
+    })
+}
+
+#[tauri::command]
+fn delete_event(app: AppHandle, id: String) -> Result<(), String> {
+    mutate(&app, |store| {
+        store.board.events.retain(|e| e.id != id);
+        Ok(())
+    })
+}
+
+/// Crea o actualiza una nota. Las más recientes primero.
+fn upsert_note(board: &mut Board, mut n: Note) -> Result<Note, String> {
+    n.title = n.title.trim().to_string();
+    if n.title.is_empty() && n.body.trim().is_empty() {
+        return Err("La nota está vacía".into());
+    }
+    if n.id.is_empty() {
+        n.id = new_id("n");
+    }
+    let now = now_ms();
+    if n.created_at == 0 {
+        n.created_at = now;
+    }
+    n.updated_at = now;
+    board.notes.retain(|x| x.id != n.id);
+    board.notes.insert(0, n.clone());
+    Ok(n)
+}
+
+#[tauri::command]
+fn save_note(app: AppHandle, note: Note) -> Result<Note, String> {
+    mutate(&app, |store| upsert_note(&mut store.board, note))
+}
+
+#[tauri::command]
+fn delete_note(app: AppHandle, id: String) -> Result<(), String> {
+    mutate(&app, |store| {
+        store.board.notes.retain(|n| n.id != id);
+        Ok(())
+    })
+}
+
+/// "nota: comprar pilas" → texto de la nota; si no empieza así, None.
+fn note_text(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let head = t.get(..5)?;
+    head.eq_ignore_ascii_case("nota:").then(|| t[5..].trim())
+}
+
 #[tauri::command]
 fn quick_add(app: AppHandle, text: String, to_focus: bool) -> Result<String, String> {
-    let (title, labels, priority, due) = parse_quick(&text);
+    if let Some(body) = note_text(&text) {
+        let body = body.to_string();
+        return mutate(&app, |store| upsert_note(&mut store.board, Note { body, ..Default::default() }).map(|n| n.id));
+    }
+    let Quick { title, labels, priority, due, time } = parse_quick(&text);
     if title.is_empty() {
         return Err("Falta el título".into());
     }
     mutate(&app, |store| {
-        let task = Task { id: new_id("t"), title, priority, labels, due, created_at: now_ms(), ..Default::default() };
+        let task = Task { id: new_id("t"), title, priority, labels, due, time, created_at: now_ms(), ..Default::default() };
         let id = task.id.clone();
         let hint = if to_focus {
             store.board.columns.iter().find(|c| c.focus).map(|c| c.id.clone())
         } else {
-            store.board.columns.first().map(|c| c.id.clone())
+            first_column(&store.board).map(|i| store.board.columns[i].id.clone())
         };
         // Si se pidió explícitamente una columna (aunque sea de terminadas), va ahí.
         match hint.and_then(|h| store.board.columns.iter().position(|c| c.id == h)) {
@@ -941,21 +1266,23 @@ fn add_attachment(state: State<'_, AppState>, request: Request<'_>) -> Result<At
             .and_then(|v| v.to_str().ok())
             .map(percent_decode)
     };
-    let task_id = header("x-task-id").filter(|t| safe_segment(t)).ok_or("Tarea inválida")?;
-    let name = sanitize_name(&header("x-file-name").unwrap_or_default());
+    let task_id = header("x-task-id").ok_or("Tarea inválida")?;
+    let name = header("x-file-name").unwrap_or_default();
+    save_attachment(&state.files, &task_id, &name, data, &header("x-mime").unwrap_or_default())
+}
+
+/// Guarda un archivo en attachments/<task_id>/ y devuelve su adjunto.
+fn save_attachment(files: &Path, task_id: &str, name: &str, data: &[u8], mime: &str) -> Result<Attachment, String> {
+    if !safe_segment(task_id) {
+        return Err("Tarea inválida".into());
+    }
+    let name = sanitize_name(name);
     let id = new_id("a");
     let file = format!("{id}-{name}");
-    let dir = state.files.join(&task_id);
+    let dir = files.join(task_id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     fs::write(dir.join(&file), data).map_err(|e| e.to_string())?;
-    Ok(Attachment {
-        id,
-        name,
-        file,
-        size: data.len() as u64,
-        mime: header("x-mime").unwrap_or_default(),
-        added_at: now_ms(),
-    })
+    Ok(Attachment { id, name, file, size: data.len() as u64, mime: mime.into(), added_at: now_ms() })
 }
 
 #[tauri::command]
@@ -1129,7 +1456,11 @@ fn build_menu(app: &AppHandle, board: &Board, autostart: bool) -> tauri::Result<
 
     for col in board.columns.iter().filter(|c| c.focus) {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
-        let header = format!("★ {} ({})", menu_text(&col.title), col.tasks.len());
+        let name = match board.projects.iter().find(|p| p.id == col.project) {
+            Some(p) if board.projects.len() > 1 => format!("{} · {}", p.name, col.title),
+            _ => col.title.clone(),
+        };
+        let header = format!("★ {} ({})", menu_text(&name), col.tasks.len());
         menu.append(&MenuItem::with_id(app, format!("hdr:{}", col.id), header, false, None::<&str>)?)?;
         if col.tasks.is_empty() {
             menu.append(&MenuItem::with_id(app, format!("empty:{}", col.id), "   (vacía)", false, None::<&str>)?)?;
@@ -1163,6 +1494,9 @@ fn refresh_tray(app: &AppHandle) {
     for t in late.iter().chain(now.iter()) {
         sig += &format!("{}:{}:{};", t.id, t.title, t.priority);
     }
+    for p in &board.projects {
+        sig += &format!("|{}", p.name);
+    }
     for c in board.columns.iter().filter(|c| c.focus) {
         sig += &format!("|{}:{}:{}", c.id, c.title, c.tasks.len());
         for t in c.tasks.iter().take(TRAY_MAX_TASKS) {
@@ -1184,7 +1518,7 @@ fn refresh_tray(app: &AppHandle) {
     let alert = n_late + n_now > 0;
     let _ = tray.set_icon(Some(if alert { state.icon_alert.clone() } else { state.icon.clone() }));
     let focus: usize = board.columns.iter().filter(|c| c.focus).map(|c| c.tasks.len()).sum();
-    let mut tip = format!("Tablero — {focus} en foco");
+    let mut tip = format!("Toto — {focus} en foco");
     if alert {
         tip += &format!("\n{}", due_summary(n_late, n_now));
     }
@@ -1199,7 +1533,8 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .plugin(tauri_plugin_autostart::Builder::new().arg("--hidden").build())
+        // Nombre de la entrada de registro de "Iniciar con Windows": el de antes de llamarse Toto, para no duplicarla.
+        .plugin(tauri_plugin_autostart::Builder::new().app_name("Tablero").arg("--hidden").build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, sc, ev| {
@@ -1218,6 +1553,10 @@ fn main() {
             get_board,
             save_board,
             quick_add,
+            save_event,
+            save_note,
+            delete_note,
+            delete_event,
             move_task,
             archive_tasks,
             restore_archived,
@@ -1231,7 +1570,12 @@ fn main() {
             attachments_dir,
             add_attachment,
             open_attachment,
-            open_external
+            open_external,
+            bot::bot_status,
+            bot::bot_set_token,
+            bot::bot_set_key,
+            bot::bot_unlink,
+            bot::bot_set_digest
         ])
         .on_menu_event(|app, ev| {
             let id = ev.id().as_ref();
@@ -1292,6 +1636,7 @@ fn main() {
                 icon_alert,
                 tray_sig: Mutex::new(String::new()),
             });
+            app.manage(bot::Bot::load(&dir));
 
             #[cfg(windows)]
             {
@@ -1314,7 +1659,7 @@ fn main() {
             #[allow(deprecated)]
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(icon)
-                .tooltip("Tablero")
+                .tooltip("Toto")
                 .menu(&menu)
                 .menu_on_left_click(false)
                 .on_tray_icon_event(|tray, ev| {
@@ -1337,6 +1682,9 @@ fn main() {
                 }
             }
 
+            // Bot de Telegram (si está configurado).
+            bot::start(app.handle().clone());
+
             // Repeticiones, archivo automático y aviso diario.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -1350,7 +1698,7 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error al iniciar Tablero");
+        .expect("error al iniciar Toto");
 }
 
 #[cfg(test)]
@@ -1392,7 +1740,7 @@ mod tests {
 
     #[test]
     fn quick_text() {
-        let (title, labels, prio, due) = parse_quick("Pagar luz #casa !alta @mañana");
+        let Quick { title, labels, priority: prio, due, .. } = parse_quick("Pagar luz #casa !alta @mañana");
         assert_eq!(title, "Pagar luz");
         assert_eq!(labels, vec!["casa"]);
         assert_eq!(prio, 3);
@@ -1456,5 +1804,111 @@ mod tests {
         let mut b = Board { columns: vec![column("Hacer", "", false, false), column("Terminado", "", false, false), column("Ideas", "", false, false)], ..Default::default() };
         migrate(&mut b);
         assert!(b.columns[1].done && !b.columns[2].done);
+    }
+
+    #[test]
+    fn quick_time_syntax() {
+        assert_eq!(quick_time("@18:00").as_deref(), Some("18:00"));
+        assert_eq!(quick_time("@9:30").as_deref(), Some("09:30"));
+        assert_eq!(quick_time("@18hs").as_deref(), Some("18:00"));
+        assert_eq!(quick_time("@7h").as_deref(), Some("07:00"));
+        assert_eq!(quick_time("@18"), None);
+        assert_eq!(quick_time("@25:00"), None);
+        assert_eq!(quick_time("@hoy"), None);
+        let q = parse_quick("Llamar al contador @mañana @18:00");
+        assert_eq!(q.title, "Llamar al contador");
+        assert_eq!(q.time.as_deref(), Some("18:00"));
+        assert_eq!(q.due, Some(fmt_date(today() + Days::days(1))));
+        // Sin día: hoy o mañana, nunca vacío.
+        assert!(parse_quick("Algo @23:59").due.is_some());
+    }
+
+    #[test]
+    fn reminders_fire_once_when_their_time_comes() {
+        let mut b = default_board();
+        let at = |h, m| NaiveDate::from_ymd_opt(2026, 12, 10).unwrap().and_hms_opt(h, m, 0).unwrap();
+        b.columns[1].tasks.push(Task {
+            id: "r1".into(),
+            title: "Llamar".into(),
+            due: Some("2026-12-10".into()),
+            time: Some("18:00".into()),
+            ..Default::default()
+        });
+        assert!(due_reminders(&mut b, at(17, 59)).is_empty());
+        let r = due_reminders(&mut b, at(18, 0));
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].time.as_str(), r[0].title.as_str()), ("18:00", "Llamar"));
+        assert!(due_reminders(&mut b, at(18, 5)).is_empty());
+        // Si cambia la hora, vuelve a avisar.
+        b.columns[1].tasks.last_mut().unwrap().time = Some("19:00".into());
+        assert_eq!(due_reminders(&mut b, at(19, 0)).len(), 1);
+    }
+
+    #[test]
+    fn done_tasks_do_not_remind() {
+        let mut b = default_board();
+        b.columns[3].tasks.push(Task { id: "r2".into(), due: Some("2026-12-10".into()), time: Some("08:00".into()), ..Default::default() });
+        let at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        assert!(due_reminders(&mut b, at).is_empty());
+    }
+
+    #[test]
+    fn events_are_validated_and_remind_once() {
+        let ev = |date: &str, time: &str, end: &str| Event {
+            title: " Dentista ".into(),
+            date: date.into(),
+            time: Some(time.into()),
+            end: Some(end.into()),
+            ..Default::default()
+        };
+        let e = clean_event(ev("2026-12-10", "9:30", "10:15")).unwrap();
+        assert_eq!((e.title.as_str(), e.time.as_deref(), e.end.as_deref()), ("Dentista", Some("09:30"), Some("10:15")));
+        assert!(e.id.starts_with('e'));
+        assert!(clean_event(ev("10/12", "09:00", "")).is_err());
+        assert!(clean_event(ev("2026-12-10", "25:00", "")).is_err());
+        // Todo el día: sin hora de fin.
+        let all_day = clean_event(ev("2026-12-10", "", "11:00")).unwrap();
+        assert_eq!((all_day.time.clone(), all_day.end.clone()), (None, None));
+
+        let mut b = default_board();
+        upsert_event(&mut b, e.clone());
+        upsert_event(&mut b, all_day);
+        let at = |h, m| NaiveDate::from_ymd_opt(2026, 12, 10).unwrap().and_hms_opt(h, m, 0).unwrap();
+        assert!(due_reminders(&mut b, at(9, 0)).is_empty());
+        let r = due_reminders(&mut b, at(9, 30));
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].title.as_str(), r[0].place.as_str()), ("Dentista", "Evento hasta las 10:15"));
+        assert!(due_reminders(&mut b, at(9, 31)).is_empty());
+        // Editar reemplaza en vez de duplicar.
+        upsert_event(&mut b, Event { title: "Dentista (Pérez)".into(), ..e });
+        assert_eq!(b.events.len(), 2);
+        assert!(b.events.iter().any(|x| x.title == "Dentista (Pérez)"));
+    }
+
+    #[test]
+    fn notes_from_the_palette_and_upserts() {
+        assert_eq!(note_text("nota: comprar pilas"), Some("comprar pilas"));
+        assert_eq!(note_text("  NOTA:ver peli"), Some("ver peli"));
+        assert_eq!(note_text("notar algo"), None);
+        assert_eq!(note_text("nota"), None);
+        let mut b = default_board();
+        assert!(upsert_note(&mut b, Note::default()).is_err());
+        let a = upsert_note(&mut b, Note { body: "uno".into(), ..Default::default() }).unwrap();
+        upsert_note(&mut b, Note { title: "Súper".into(), ..Default::default() }).unwrap();
+        upsert_note(&mut b, Note { body: "uno editada".into(), ..a.clone() }).unwrap();
+        assert_eq!(b.notes.len(), 2);
+        assert_eq!((b.notes[0].id.as_str(), b.notes[0].body.as_str()), (a.id.as_str(), "uno editada"));
+        assert_eq!(b.notes[0].created_at, a.created_at);
+    }
+
+    #[test]
+    fn old_boards_move_into_a_personal_project() {
+        let mut b = Board { version: 1, columns: vec![column("Hacer", "", false, false), column("Hecho", "", false, true)], ..Default::default() };
+        migrate(&mut b);
+        assert_eq!(b.version, BOARD_VERSION);
+        assert_eq!(b.projects.len(), 1);
+        assert_eq!(b.projects[0].name, "Personal");
+        assert!(b.columns.iter().all(|c| c.project == b.projects[0].id));
+        assert_eq!(first_column(&b), Some(0));
     }
 }

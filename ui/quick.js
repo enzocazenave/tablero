@@ -19,8 +19,12 @@ function build(keepId) {
   const query = q.value.trim();
   items = [];
   if (query) {
-    const p = parseQuick(query);
-    if (p.title) items.push({ type: 'create', parsed: p });
+    const note = /^nota:/i.test(query) ? query.slice(5).trim() : null;
+    if (note) items.push({ type: 'create', note });
+    else if (note === null) {
+      const p = parseQuick(query);
+      if (p.title) items.push({ type: 'create', parsed: p });
+    }
   }
   // Columnas en foco primero, el resto en su orden.
   const cols = [...board.columns.filter((c) => c.focus), ...board.columns.filter((c) => !c.focus)];
@@ -55,9 +59,19 @@ function renderList() {
       el = h('div', 'p-header');
       const dot = h('span', 'dot');
       dot.style.background = it.col.color;
-      el.append(dot, h('span', null, it.col.title));
+      const p = (board.projects || []).length > 1 && board.projects.find((x) => x.id === it.col.project);
+      el.append(dot, h('span', null, p ? `${p.name} · ${it.col.title}` : it.col.title));
       if (it.col.focus) { const s = h('span', 'p-star'); s.innerHTML = icon('star', 11); el.append(s); }
       el.append(h('span', 'p-hcount', String(it.count)));
+    } else if (it.type === 'create' && it.note) {
+      el = h('div', 'p-item p-create');
+      const ic = h('span', 'p-item-ic');
+      ic.innerHTML = icon('note', 14);
+      const text = h('span', 'p-title');
+      text.append('Guardar nota ', h('strong', null, `«${it.note}»`));
+      const hint = h('span', 'p-hint');
+      hint.innerHTML = '<kbd>Enter</kbd> guardar';
+      el.append(ic, text, hint);
     } else if (it.type === 'create') {
       el = h('div', 'p-item p-create');
       const ic = h('span', 'p-item-ic');
@@ -69,8 +83,8 @@ function renderList() {
       for (const l of it.parsed.labels) el.append(labelChip(l));
       if (it.parsed.due) {
         const c = h('span', 'chip');
-        c.innerHTML = icon('calendar', 11);
-        c.append(it.parsed.due === isoDate() ? 'Hoy' : 'Mañana');
+        c.innerHTML = icon(it.parsed.time ? 'bell' : 'calendar', 11);
+        c.append(dueText(it.parsed.due, it.parsed.time).text);
         el.append(c);
       }
       const hint = h('span', 'p-hint');

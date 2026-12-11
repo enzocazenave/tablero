@@ -24,19 +24,46 @@ function isoDate(offset = 0) {
 }
 const DUE_WORDS = { hoy: 0, 'mañana': 1, manana: 1 };
 
-/** "Arreglar login #auth !alta @mañana" → { title, labels, priority, due } */
+/** "@18:00", "@9:30", "@18hs", "@7h" → "HH:MM" (igual que `quick_time` en Rust). "@18" no. */
+function quickTime(w) {
+  const m = /^@(\d{1,2})(?::(\d{2}))?(hs|h)?$/i.exec(w);
+  if (!m || (!m[2] && !m[3])) return null;
+  const hh = +m[1], mm = +(m[2] || 0);
+  if (hh > 23 || mm > 59) return null;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+const nowHM = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+
+/** "Llamar al contador #trabajo !alta @mañana @18:00" → { title, labels, priority, due, time } */
 function parseQuick(text) {
   const words = [], labels = [];
-  let priority = 0, due = null;
+  let priority = 0, due = null, time = null;
   for (const w of text.split(/\s+/).filter(Boolean)) {
+    const t = quickTime(w);
     const p = w[0] === '!' && PRIO_WORDS[w.slice(1).toLowerCase()];
     const d = w[0] === '@' ? DUE_WORDS[w.slice(1).toLowerCase()] : undefined;
-    if (w.length > 1 && w[0] === '#') labels.push(w.slice(1).toLowerCase());
+    if (t) time = t;
+    else if (w.length > 1 && w[0] === '#') labels.push(w.slice(1).toLowerCase());
     else if (p) priority = p;
     else if (d !== undefined) due = isoDate(d);
     else words.push(w);
   }
-  return { title: words.join(' '), labels, priority, due };
+  // Con hora y sin día: hoy, o mañana si esa hora ya pasó.
+  if (time && !due) due = isoDate(time > nowHM() ? 0 : 1);
+  return { title: words.join(' '), labels, priority, due, time };
+}
+
+/** Texto corto de un vencimiento: "Hoy 18:00", "Mañana", "12 dic". */
+function dueText(due, time) {
+  if (!due) return null;
+  const d = new Date(due + 'T00:00:00');
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((d - today) / 86400000);
+  let text = diff === 0 ? 'Hoy' : diff === 1 ? 'Mañana' : diff === -1 ? 'Ayer'
+    : d.toLocaleDateString('es-AR', { day: 'numeric', month: 'short' });
+  if (time) text += ' ' + time;
+  const late = diff < 0 || (diff === 0 && time && time <= nowHM());
+  return { text, diff, cls: late ? 'late' : diff === 0 ? 'today' : '' };
 }
 
 // ---------- Filtros de búsqueda ----------
@@ -125,6 +152,15 @@ const ICONS = {
   checkCircle: '<circle cx="8" cy="8" r="6.25"/><path d="m5.5 8.2 1.8 1.8 3.4-3.6"/>',
   undo: '<path d="M5.5 3 2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H7"/>',
   clock: '<circle cx="8" cy="8" r="6.25"/><path d="M8 4.5V8l2.5 1.5"/>',
+  send: '<path d="M14 2 7 9M14 2l-4.5 12L7 9 2 6.5z"/>',
+  key: '<circle cx="5" cy="11" r="2.5"/><path d="m6.8 9.2 6.7-6.7M11 4.5l1.5 1.5M9.5 6l1 1"/>',
+  link: '<path d="M7 9a3 3 0 0 0 4.2 0l2-2A3 3 0 0 0 9 2.8l-.8.8M9 7a3 3 0 0 0-4.2 0l-2 2A3 3 0 0 0 7 13.2l.8-.8"/>',
+  bell: '<path d="M4 6.5a4 4 0 0 1 8 0c0 3 1.2 4.3 1.5 4.5h-11C2.8 10.8 4 9.5 4 6.5zM6.5 13a1.6 1.6 0 0 0 3 0"/>',
+  chevronLeft: '<path d="m10 3.5-4.5 4.5 4.5 4.5"/>',
+  chevronRight: '<path d="m6 3.5 4.5 4.5-4.5 4.5"/>',
+  pin: '<path d="M6 2h4l-.5 4 2.5 2.5v1H4v-1L6.5 6zM8 9.5V14"/>',
+  note: '<path d="M3.5 2h6l3 3v8.5a.5.5 0 0 1-.5.5H3.5a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5z"/><path d="M9.5 2v3h3M5.5 8h5M5.5 10.5h3.5"/>',
+  today: '<rect x="2" y="3" width="12" height="11" rx="1.5"/><path d="M2 6.5h12M5.5 1.5v3M10.5 1.5v3"/><circle cx="8" cy="10.2" r="1.3" fill="currentColor" stroke="none"/>',
 };
 function icon(name, size = 16) {
   return `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
